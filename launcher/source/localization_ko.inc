@@ -702,7 +702,7 @@ constexpr KoreanTranslation s_koreanText[] = {
     {"How many of the Switch's four CPU cores this process may use. Shortcuts created from the launcher run on all four and keep audio and input on core 3, away from the emulator; launching from the album applet leaves core 3 to the system.",
      "이 프로세스가 사용할 수 있는 Switch CPU 코어 수(최대 4개)입니다. 런처에서 만든 바로가기는 4개 코어를 모두 사용하며, 오디오와 입력은 에뮬레이터와 분리된 3번 코어에서 처리합니다. 앨범 애플릿에서 실행하면 3번 코어는 시스템이 사용합니다."},
     {"Chooses the graphics backend used by the emulator. Deko3D renders PS2 GS draws directly on the Switch GPU. Vulkan (NVK) and Deko3D support frame generation. OpenGL can use native NVC0 or Zink over NVK.",
-     "에뮬레이터가 사용할 그래픽 백엔드를 선택합니다. Deko3D는 PS2 GS 그리기를 Switch GPU에서 직접 렌더링합니다. Vulkan (NVK)과 Deko3D는 프레임 생성을 지원합니다. OpenGL은 네이티브 NVC0 또는 NVK 기반 Zink를 사용할 수 있습니다."},
+     "에뮬레이터가 사용할 그래픽 백엔드를 선택합니다. Deko3D는 PS2 GS 그리기를 Switch GPU에서 직접 렌더링합니다. Vulkan (NVK)와 Deko3D는 프레임 생성을 지원합니다. OpenGL은 네이티브 NVC0 또는 NVK 기반 Zink를 사용할 수 있습니다."},
     {"Makes LSFG 2x available for this launch. Frame generation starts Off in-game and must be enabled from the overlay. Native 50/60 FPS sources use protected passthrough. Requires Vulkan or Deko3D and a user-supplied Lossless.dll.",
      "이번 실행에서 LSFG 2배를 사용할 수 있게 합니다. 게임 안에서는 프레임 생성이 꺼진 상태로 시작하므로 오버레이에서 직접 켜야 합니다. 원래 50/60 FPS인 영상은 보호된 패스스루로 처리합니다. Vulkan 또는 Deko3D와 직접 준비한 Lossless.dll이 필요합니다."},
     {"Controller mapping", "컨트롤러 매핑"},
