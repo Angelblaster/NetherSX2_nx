@@ -20,11 +20,21 @@ struct Translation
   const char* zhHant;
 };
 
-constexpr std::array<LauncherLanguage, 9> s_languages{{
+// Korean lives in its own two-column table (localization_ko.inc) so the shared
+// eight-language catalogue below stays untouched when it is updated.
+struct KoreanTranslation
+{
+  const char* en;
+  const char* ko;
+};
+
+#include "localization_ko.inc"
+
+constexpr std::array<LauncherLanguage, 10> s_languages{{
     {"system", "System"}, {"en", "English"}, {"fr", "Français"},
     {"de", "Deutsch"},   {"es", "Español"}, {"it", "Italiano"},
     {"pt", "Português"}, {"zh-Hans", "简体中文"},
-    {"zh-Hant", "繁體中文"},
+    {"zh-Hant", "繁體中文"}, {"ko", "한국어"},
 }};
 
 // Only short, unambiguous launcher strings live here.  The detailed PS2 setting
@@ -743,6 +753,8 @@ std::string SystemCode()
   case SetLanguage_ZHTW:
   case SetLanguage_ZHHANT:
     return "zh-Hant";
+  case SetLanguage_KO:
+    return "ko";
   default:
     return "en";
   }
@@ -769,6 +781,13 @@ bool LauncherLocalization::SetLanguage(std::string_view preference)
   m_preference = Languages()[selected].code;
   m_resolved = m_preference == "system" ? SystemCode() : m_preference;
   m_catalog.clear();
+  if (m_resolved == "ko")
+  {
+    for (const KoreanTranslation& item : s_koreanText)
+      if (item.ko && item.ko[0])
+        m_catalog.emplace(item.en, item.ko);
+    return true;
+  }
   int column = 0;
   if (m_resolved == "fr") column = 1;
   else if (m_resolved == "de") column = 2;

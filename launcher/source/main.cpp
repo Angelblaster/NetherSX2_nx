@@ -85,6 +85,16 @@ static const char* tr(const char* source)
   return source ? g_localization.Translate(source).data() : "";
 }
 
+// Formats a launcher-owned printf template after translating it. Only the
+// template is looked up; titles, paths and numbers passed in stay untouched.
+template <typename... Args>
+static std::string trFormat(const char *format, Args... args)
+{
+  char buffer[1024];
+  snprintf(buffer, sizeof(buffer), tr(format), args...);
+  return buffer;
+}
+
 static std::string trim(const std::string &s) {
   size_t a = s.find_first_not_of(" \t\r\n");
   if (a == std::string::npos) return "";
@@ -421,7 +431,7 @@ static const Choice C_players[]  = { {"1","1"}, {"2","2"} };
 static const Choice C_launcherLanguage[] = {
   {"System", "system"}, {"English", "en"}, {"Français", "fr"},
   {"Deutsch", "de"}, {"Español", "es"}, {"Italiano", "it"}, {"Português", "pt"},
-  {"简体中文", "zh-Hans"}, {"繁體中文", "zh-Hant"}
+  {"简体中文", "zh-Hans"}, {"繁體中文", "zh-Hant"}, {"한국어", "ko"}
 };
 static const Choice C_launcherTheme[] = { {"PS2","animated"}, {"Classic","classic"} };
 static const Choice C_gridColumns[] = { {"3","3"}, {"4","4"}, {"5","5"}, {"6","6"}, {"7","7"}, {"8","8"} };
@@ -870,10 +880,10 @@ static SettingHelpInfo settingHelpFor(const Opt &option) {
       if(!strcmp(entry.key,option.key)) return {entry.kind,entry.text};
     if(!strncmp(option.key,"Wrapper/Pad1/",13)&&option.ch==C_btn)
       return {"Controller mapping",
-              std::string("Maps PS2 ")+option.label+" to a Switch controller button. Press A on this row, then press the desired button; choose None to leave it unmapped."};
+              trFormat("Maps PS2 %s to a Switch controller button. Press A on this row, then press the desired button; choose None to leave it unmapped.",tr(option.label))};
     if(option.type==OT_HOTKEY)
       return {"Hotkey binding",
-              std::string("Assigns a Switch button or button combination to ")+option.label+". Press A, hold every button in the combination, then release them."};
+              trFormat("Assigns a Switch button or button combination to %s. Press A, hold every button in the combination, then release them.",tr(option.label))};
   }
   if(option.type==OT_SUBMENU){
     if(option.sub==SCR_ENHANCE)
@@ -1097,7 +1107,147 @@ static PlSharedFontType launcherFontType()
   const std::string_view code = g_localization.ResolvedCode();
   if (code == "zh-Hans") return PlSharedFontType_ChineseSimplified;
   if (code == "zh-Hant") return PlSharedFontType_ChineseTraditional;
+  if (code == "ko") return PlSharedFontType_KO;
   return PlSharedFontType_Standard;
+}
+
+// Every launcher font has a twin opened from a second system font. The Korean
+// face has no kana or kanji and the other faces have no Hangul, so a line that
+// mixes them (a Japanese game title in the Korean UI, the Korean entry in the
+// language list) borrows only its missing glyphs from the twin.
+static TTF_Font *g_fallbackFonts[5] = {};
+
+static PlSharedFontType fallbackFontType(PlSharedFontType primary)
+{
+  return primary == PlSharedFontType_KO ? PlSharedFontType_Standard : PlSharedFontType_KO;
+}
+
+static TTF_Font *fallbackFontFor(TTF_Font *font)
+{
+  TTF_Font *const primary[5] = {g_font_sm, g_font, g_font_big, g_font_caption, g_font_hint};
+  for (int index = 0; index < 5; index++)
+    if (font && font == primary[index]) return g_fallbackFonts[index];
+  return nullptr;
+}
+
+static void closeFallbackFonts()
+{
+  for (TTF_Font *&font : g_fallbackFonts)
+  {
+    if (font) TTF_CloseFont(font);
+    font = nullptr;
+  }
+}
+
+// Decodes one UTF-8 sequence; a malformed byte is consumed on its own.
+static size_t utf8Sequence(const unsigned char *text, uint32_t &codepoint)
+{
+  const unsigned char lead = text[0];
+  size_t length = lead < 0x80 ? 1 : (lead & 0xe0) == 0xc0 ? 2 : (lead & 0xf0) == 0xe0 ? 3 :
+                  (lead & 0xf8) == 0xf0 ? 4 : 1;
+  for (size_t index = 1; index < length; index++)
+    if ((text[index] & 0xc0) != 0x80) { length = 1; break; }
+  if (length == 1) { codepoint = lead; return 1; }
+  codepoint = lead & (0x7f >> length);
+  for (size_t index = 1; index < length; index++) codepoint = (codepoint << 6) | (text[index] & 0x3f);
+  return length;
+}
+
+static bool glyphProvided(TTF_Font *font, uint32_t codepoint)
+{
+  return codepoint <= 0xffff && TTF_GlyphIsProvided(font, (Uint16)codepoint);
+}
+
+static bool needsFallbackGlyph(TTF_Font *font, TTF_Font *fallback, uint32_t codepoint)
+{
+  return codepoint >= 0x80 && !glyphProvided(font, codepoint) && glyphProvided(fallback, codepoint);
+}
+
+struct FontRun
+{
+  TTF_Font *font;
+  std::string text;
+};
+
+// Returns false for the ordinary case where the primary font has every glyph;
+// only then is the text split into runs that alternate between the two faces.
+static bool splitFontRuns(TTF_Font *font, const char *text, std::vector<FontRun> &runs)
+{
+  TTF_Font *fallback = fallbackFontFor(font);
+  if (!fallback || !text) return false;
+  bool borrowed = false;
+  for (const unsigned char *cursor = (const unsigned char *)text; *cursor && !borrowed;)
+  {
+    uint32_t codepoint = 0;
+    cursor += utf8Sequence(cursor, codepoint);
+    borrowed = needsFallbackGlyph(font, fallback, codepoint);
+  }
+  if (!borrowed) return false;
+  for (const unsigned char *cursor = (const unsigned char *)text; *cursor;)
+  {
+    uint32_t codepoint = 0;
+    const size_t length = utf8Sequence(cursor, codepoint);
+    TTF_Font *chosen = needsFallbackGlyph(font, fallback, codepoint) ? fallback : font;
+    if (runs.empty() || runs.back().font != chosen) runs.push_back({chosen, {}});
+    runs.back().text.append((const char *)cursor, length);
+    cursor += length;
+  }
+  return true;
+}
+
+static SDL_Surface *renderTextSurface(TTF_Font *font, const char *text, SDL_Color color)
+{
+  std::vector<FontRun> runs;
+  if (!splitFontRuns(font, text, runs)) return TTF_RenderUTF8_Blended(font, text, color);
+  std::vector<SDL_Surface *> parts;
+  parts.reserve(runs.size());
+  int width = 0;
+  for (const FontRun &run : runs)
+  {
+    SDL_Surface *part = TTF_RenderUTF8_Blended(run.font, run.text.c_str(), color);
+    if (!part)
+    {
+      for (SDL_Surface *done : parts) SDL_FreeSurface(done);
+      return TTF_RenderUTF8_Blended(font, text, color);
+    }
+    parts.push_back(part);
+    width += part->w;
+  }
+  // Runs sit on the primary font's baseline inside its line height, so every
+  // caller still gets exactly the box fontHeight() promised.
+  SDL_Surface *line = SDL_CreateRGBSurfaceWithFormat(0, std::max(1, width),
+                                                     std::max(1, TTF_FontHeight(font)), 32,
+                                                     SDL_PIXELFORMAT_ARGB8888);
+  if (line)
+  {
+    SDL_FillRect(line, nullptr, SDL_MapRGBA(line->format, color.r, color.g, color.b, 0));
+    const int ascent = TTF_FontAscent(font);
+    int x = 0;
+    for (size_t index = 0; index < parts.size(); index++)
+    {
+      SDL_SetSurfaceBlendMode(parts[index], SDL_BLENDMODE_NONE);
+      SDL_Rect target{x, ascent - TTF_FontAscent(runs[index].font), parts[index]->w, parts[index]->h};
+      SDL_BlitSurface(parts[index], nullptr, line, &target);
+      x += parts[index]->w;
+    }
+  }
+  for (SDL_Surface *part : parts) SDL_FreeSurface(part);
+  return line ? line : TTF_RenderUTF8_Blended(font, text, color);
+}
+
+static bool measureTextWidth(TTF_Font *font, const char *text, int &width)
+{
+  std::vector<FontRun> runs;
+  int height = 0;
+  if (!splitFontRuns(font, text, runs)) return TTF_SizeUTF8(font, text, &width, &height) == 0;
+  width = 0;
+  for (const FontRun &run : runs)
+  {
+    int partWidth = 0;
+    if (TTF_SizeUTF8(run.font, run.text.c_str(), &partWidth, &height) != 0) return false;
+    width += partWidth;
+  }
+  return true;
 }
 
 static bool reloadLauncherFonts()
@@ -1147,6 +1297,20 @@ static bool reloadLauncherFonts()
   g_font_caption = caption;
   g_font_hint = hint;
   g_loadedFontType = requestedType;
+
+  // The twin set is optional: without it text simply renders as before.
+  closeFallbackFonts();
+  PlFontData fallbackData{};
+  if (R_SUCCEEDED(plGetSharedFontByType(&fallbackData, fallbackFontType(requestedType))) &&
+      fallbackData.address && fallbackData.size && fallbackData.size <= INT_MAX)
+  {
+    const int sizes[5] = {20, 26, 32, 14, 18};  // sm, normal, big, caption, hint
+    for (int index = 0; index < 5; index++)
+    {
+      SDL_RWops* rw = SDL_RWFromConstMem(fallbackData.address, static_cast<int>(fallbackData.size));
+      g_fallbackFonts[index] = rw ? TTF_OpenFontRW(rw, 1, (int)std::lround(sizes[index] * g_uiScale)) : nullptr;
+    }
+  }
   return true;
 }
 
@@ -1355,7 +1519,7 @@ static void drawText(TTF_Font*f,int x,int y,const char*s,SDL_Color c){
     SDL_RenderCopyF(g_ren,found->second.texture,nullptr,&d);
     return;
   }
-  SDL_Surface*sf=TTF_RenderUTF8_Blended(f,s,c); if(!sf) return;
+  SDL_Surface*sf=renderTextSurface(f,s,c); if(!sf) return;
   SDL_Texture*t=SDL_CreateTextureFromSurface(g_ren,sf);
   const size_t bytes=(size_t)sf->w*(size_t)sf->h*4;
   const float w=sf->w/g_fontScale,h=sf->h/g_fontScale; SDL_FreeSurface(sf);
@@ -1375,7 +1539,7 @@ static int textW(TTF_Font*f,const char*s){
   if(!f||!s||!*s) return 0;
   MetricKey key{f,s}; auto found=g_metricCache.find(key);
   if(found!=g_metricCache.end()){ found->second.use=++g_textUseSerial; return found->second.width; }
-  int w=0,h=0; if(TTF_SizeUTF8(f,s,&w,&h)!=0) return 0;
+  int w=0; if(!measureTextWidth(f,s,w)) return 0;
   w=fontMetric(w); rememberTextMetric(f,s,w); return w;
 }
 
@@ -1543,7 +1707,7 @@ static void buttonHintSize(const char *button,int &width,int &height){
     SDL_QueryTexture(glyph,nullptr,nullptr,&width,&height);
     width/=GLYPH_SS; height/=GLYPH_SS;
   } else if(button&&button[0]) {
-    width=textW(g_font_hint,button)+14;
+    width=textW(g_font_hint,tr(button))+14;
     height=fontHeight(g_font_hint)+6;
   }
 }
@@ -1556,7 +1720,7 @@ static void drawButtonGlyph(int x,int cy,const char *button){
     SDL_RenderCopy(g_ren,glyph,nullptr,&destination);
   } else if(button&&button[0]) {
     roundedPanel(x,cy-height/2,width,height,COL_CARD,COL_DIM,height/2);
-    drawTextC(g_font_hint,x+width/2,cy-fontHeight(g_font_hint)/2,button,COL_TXT);
+    drawTextC(g_font_hint,x+width/2,cy-fontHeight(g_font_hint)/2,tr(button),COL_TXT);
   }
 }
 
@@ -3258,9 +3422,10 @@ static bool promptTextMode(const char *header, const char *initial, char *out, s
   out[0] = 0;
   if (R_FAILED(swkbdCreate(&kbd, 0))) return false;
   if(password) swkbdConfigMakePresetPassword(&kbd); else swkbdConfigMakePresetDefault(&kbd);
-  if (header) swkbdConfigSetHeaderText(&kbd, header);
-  if (subText) swkbdConfigSetSubText(&kbd, subText);
-  if (guideText) swkbdConfigSetGuideText(&kbd, guideText);
+  // Prompt captions are launcher-owned; the initial and entered text never is.
+  if (header) swkbdConfigSetHeaderText(&kbd, tr(header));
+  if (subText) swkbdConfigSetSubText(&kbd, tr(subText));
+  if (guideText) swkbdConfigSetGuideText(&kbd, tr(guideText));
   if (initial && *initial) swkbdConfigSetInitialText(&kbd, initial);
   swkbdConfigSetStringLenMax(&kbd, (u32)(outSize - 1));
   Result rc = swkbdShow(&kbd, out, outSize);
@@ -3413,7 +3578,7 @@ static bool transferFrame(TransferState &state) {
   drawLocalizedHeader("File transfer",nullptr);
   int bw=SW*2/3,bx=(SW-bw)/2,by=SH/2-24,bh=42;
   glassPanel(bx-32,settingsListY(),bw+64,by+132-settingsListY());
-  drawTextC(g_font_sm,SW/2,settingsListY()+20,ellipsizedText(g_font_sm,current,bw).c_str(),COL_DIM);
+  drawTextC(g_font_sm,SW/2,settingsListY()+20,ellipsizedText(g_font_sm,uiText(current.c_str()),bw).c_str(),COL_DIM);
   uint64_t done=state.done.load(std::memory_order_relaxed);
   uint64_t total=state.total.load(std::memory_order_relaxed);
   uint64_t progress=total?std::min(done,total):0;
@@ -3422,7 +3587,7 @@ static bool transferFrame(TransferState &state) {
   int percent=total?(int)(progress*100/total):0;
   snprintf(text,sizeof(text),"%d%%  -  %.1f / %.1f MiB",percent,done/1048576.0,total/1048576.0);
   drawTextC(g_font,SW/2,by+66,text,COL_TXT);
-  if(state.cancelled.load()) drawTextC(g_font_sm,SW/2,SH-72,"Cancelling...",COL_VAL);
+  if(state.cancelled.load()) drawTextC(g_font_sm,SW/2,SH-72,tr("Cancelling..."),COL_VAL);
   else drawSettingsFooter("B  Cancel");
   SDL_RenderPresent(g_ren);
   return !state.cancelled.load();
@@ -3572,7 +3737,7 @@ static bool executePaste(const std::string &folder) {
   }
   if(ok){ g_rescanAfterSettings=true; if(g_fileClipboard.move) g_fileClipboard={}; toastStatic("Transfer complete"); }
   else if(state.cancelled.load()){ toastStatic("Transfer cancelled"); }
-  else { std::string error=transferError(state); modalMessage(uiText("Transfer failed").c_str(),{error.empty()?uiText("The file transfer could not be completed."):error}); }
+  else { std::string error=transferError(state); modalMessage(uiText("Transfer failed").c_str(),{uiText(error.empty()?"The file transfer could not be completed.":error.c_str())}); }
   return ok;
 }
 
@@ -3620,7 +3785,7 @@ static bool mountSmbInteractive(const SwitchStorage::SmbShare &share) {
   runBusyTask("Connecting SMB share",share.name.empty()?share.share:share.name,
               [&]{ mounted=SwitchStorage::MountSmb(share,&error,&cancel); },&cancel);
   if(!mounted&&!cancel.load(std::memory_order_acquire))
-    modalMessage(uiText("SMB connection failed").c_str(),{share.name,error});
+    modalMessage(uiText("SMB connection failed").c_str(),{share.name,uiText(error.c_str())});
   if(mounted) g_rescanAfterSettings=true;
   return mounted;
 }
@@ -3736,7 +3901,7 @@ static bool editSmbShare(SwitchStorage::SmbShare &share,bool creating) {
     }
 
     clearUiBackground();
-    drawHeader(creating?"Add SMB network share":"Edit SMB network share",edited.name.empty()?nullptr:edited.name.c_str());
+    drawLocalizedHeader(creating?"Add SMB network share":"Edit SMB network share",edited.name.empty()?nullptr:edited.name.c_str());
     int rowHeight=54,y0=topBarH()+26;
     int margin=56,helpWidth=420,gap=28;
     int formWidth=SW-margin*2-helpWidth-gap,helpX=margin+formWidth+gap;
@@ -3744,26 +3909,26 @@ static bool editSmbShare(SwitchStorage::SmbShare &share,bool creating) {
     glassPanel(margin,y0-10,formWidth,panelHeight);
     glassPanel(helpX,y0-10,helpWidth,panelHeight);
     const char *labels[fieldCount]={"Display name","Server / IP address","Shared folder","Username","Password","Workgroup","Connect at startup"};
-    std::string password=edited.password.empty()?"Not set":std::string(std::min<size_t>(16,edited.password.size()),'*');
+    std::string password=edited.password.empty()?tr("Not set"):std::string(std::min<size_t>(16,edited.password.size()),'*');
     const std::string values[fieldCount]={
-      edited.name.empty()?"Not set":edited.name,
-      edited.server.empty()?"Not set":edited.server,
-      edited.share.empty()?"Not set":sharedFolder(),
-      edited.user.empty()?"Guest":edited.user,
+      edited.name.empty()?tr("Not set"):edited.name,
+      edited.server.empty()?tr("Not set"):edited.server,
+      edited.share.empty()?tr("Not set"):sharedFolder(),
+      edited.user.empty()?tr("Guest"):edited.user,
       password,
-      edited.domain.empty()?"Optional":edited.domain,
-      edited.autoMount?"On":"Off"
+      edited.domain.empty()?tr("Optional"):edited.domain,
+      tr(edited.autoMount?"On":"Off")
     };
     for(int index=0;index<fieldCount;index++){
       int y=y0+index*rowHeight; bool current=sel==index;
       if(current) drawRowHighlight(margin+8,y,formWidth-16,rowHeight-2);
-      drawText(g_font_sm,margin+30,y+(rowHeight-fontHeight(g_font_sm))/2,labels[index],current?COL_VAL:COL_DIM);
+      drawText(g_font_sm,margin+30,y+(rowHeight-fontHeight(g_font_sm))/2,tr(labels[index]),current?COL_VAL:COL_DIM);
       drawScrollTextR(g_font,margin+formWidth-24,y+(rowHeight-fontHeight(g_font))/2,formWidth/2-30,values[index].c_str(),current?COL_VAL:COL_TXT);
     }
     int buttonY=y0+fieldCount*rowHeight+10; bool buttonSelected=sel==saveRow;
     drawButtonPanel(margin+14,buttonY,formWidth-28,rowHeight-4,buttonSelected);
     drawTextC(g_font,margin+formWidth/2,buttonY+(rowHeight-fontHeight(g_font))/2-2,
-              creating?"Connect and save":"Save changes",buttonSelected?COL_VAL:COL_HI);
+              tr(creating?"Connect and save":"Save changes"),buttonSelected?COL_VAL:COL_HI);
 
     static const char *helpTitle[totalRows]={"Display name","Server / IP address","Shared folder","Username","Password","Workgroup","Connect at startup","Save share"};
     static const char *helpLine1[totalRows]={
@@ -3774,12 +3939,12 @@ static bool editSmbShare(SwitchStorage::SmbShare &share,bool creating) {
       "Example: Living room NAS","Example: 192.168.1.20 or NAS.local","Nested folders are supported.","Use the account configured on your NAS or PC.",
       "The value is masked on this screen.","Example: WORKGROUP","Turn this off for manually connected shares.","Connection errors will be shown after saving."
     };
-    drawText(g_font_big,helpX+28,y0+22,helpTitle[sel],COL_HI);
+    drawText(g_font_big,helpX+28,y0+22,tr(helpTitle[sel]),COL_HI);
     int helpLineHeight=fontHeight(g_font_sm)+4;
-    drawWrapped(g_font_sm,helpX+28,y0+92,helpWidth-56,helpLineHeight,2,helpLine1[sel],COL_TXT);
-    drawWrapped(g_font_sm,helpX+28,y0+156,helpWidth-56,helpLineHeight,2,helpLine2[sel],COL_DIM);
+    drawWrapped(g_font_sm,helpX+28,y0+92,helpWidth-56,helpLineHeight,2,tr(helpLine1[sel]),COL_TXT);
+    drawWrapped(g_font_sm,helpX+28,y0+156,helpWidth-56,helpLineHeight,2,tr(helpLine2[sel]),COL_DIM);
     std::string address="smb://"+(edited.server.empty()?std::string("server"):edited.server)+"/"+(edited.share.empty()?std::string("share"):sharedFolder());
-    drawText(g_font_sm,helpX+28,y0+210,"Connection preview",COL_DIM);
+    drawText(g_font_sm,helpX+28,y0+210,tr("Connection preview"),COL_DIM);
     drawScrollTextL(g_font,helpX+28,y0+244,helpWidth-56,address.c_str(),COL_VAL);
     // A means something different on a text field, on the auto-connect toggle
     // and on the save button, and Left / Right only moves the toggle.
@@ -3833,7 +3998,7 @@ static void networkSharesScreen() {
           } else {
             auto &share=shares[sel-1]; bool mounted=SwitchStorage::IsSmbMounted(share.id);
             const char *actions[]={mounted?"Disconnect":"Connect","Edit","Toggle connect at startup","Remove"};
-            int action=dropdown(share.name.c_str(),actions,4,0);
+            int action=dropdown(share.name.c_str(),actions,4,0,false,true);
             if(action==0){
               if(mounted) SwitchStorage::UnmountSmb(share.id);
               else mountSmbInteractive(share);
@@ -3859,16 +4024,16 @@ static void networkSharesScreen() {
       }
       if(rebuild) break;
       clearUiBackground();
-      std::string summary=std::to_string(shares.size())+(shares.size()==1?" saved share":" saved shares");
+      std::string summary=trFormat(shares.size()==1?"%d saved share":"%d saved shares",(int)shares.size());
       drawLocalizedHeader("SMB network shares",summary.c_str());
       glassPanel(44,listY-8,SW-88,std::max(1,std::min(vis,n-top))*rowHeight+16);
       for(int row=0;row<vis&&top+row<n;row++){
         int index=top+row,y=listY+row*rowHeight; bool current=index==sel;
         if(current) drawRowHighlight(56,y+2,SW-112,rowHeight-4);
-        if(index==0) drawText(g_font,82,y+(rowHeight-fontHeight(g_font))/2,"[ Add SMB share ]",current?COL_VAL:COL_HI);
+        if(index==0) drawText(g_font,82,y+(rowHeight-fontHeight(g_font))/2,tr("[ Add SMB share ]"),current?COL_VAL:COL_HI);
         else { const auto &share=shares[index-1]; bool mounted=SwitchStorage::IsSmbMounted(share.id);
           drawText(g_font,82,y+4,fittedText(g_font,share.name,SW/2).c_str(),current?COL_VAL:COL_TXT);
-          std::string status=mounted?"Connected":(share.autoMount?"Disconnected - auto":"Disconnected");
+          std::string status=tr(mounted?"Connected":(share.autoMount?"Disconnected - auto":"Disconnected"));
           drawTextR(g_font_sm,SW-82,y+8,status.c_str(),mounted?(SDL_Color){120,220,120,255}:COL_DIM);
           std::string address="smb://"+share.server+"/"+share.share+(share.path.empty()?std::string{}:"/"+share.path);
           drawText(g_font_sm,82,y+34,ellipsizedText(g_font_sm,address,SW-340).c_str(),COL_DIM); }
@@ -3997,31 +4162,31 @@ static void ensureSavedPathMountedAtStartup(const std::string &path) {
 static std::vector<BrowserItem> browserItems(const std::string &current,BrowserMode mode,bool &opened) {
   std::vector<BrowserItem> items; opened=true;
   if(current.empty()){
-    items.push_back({"SD card","sdmc:/",BrowserItemKind::Location,true,"Internal SD storage"});
+    items.push_back({tr("SD card"),"sdmc:/",BrowserItemKind::Location,true,tr("Internal SD storage")});
     for(const auto &usb:SwitchStorage::ListUsbLocations())
-      items.push_back({usb.label,usb.path,BrowserItemKind::Location,true,"USB mass storage",usb.id});
+      items.push_back({usb.label,usb.path,BrowserItemKind::Location,true,tr("USB mass storage"),usb.id});
     for(const auto &share:loadSmbSharesFromStore()){
       bool mounted=SwitchStorage::IsSmbMounted(share.id);
-      std::string label="SMB - "+(share.name.empty()?share.share:share.name)+(mounted?"":" (disconnected)");
+      std::string label="SMB - "+(share.name.empty()?share.share:share.name)+(mounted?"":tr(" (disconnected)"));
       items.push_back({label,SwitchStorage::SmbBrowsePath(share),BrowserItemKind::Smb,true,
-                       mounted?"SMB - Connected":"SMB - Connect"});
+                       tr(mounted?"SMB - Connected":"SMB - Connect")});
     }
     for(const auto &favorite:loadFavoriteFolders())
-      items.push_back({"Pinned - "+favorite,favorite,BrowserItemKind::Location,true,"Pinned folder"});
-    items.push_back({"Manage SMB shares","",BrowserItemKind::ManageSmb,true,"Add / edit / connect"});
+      items.push_back({tr("Pinned - ")+favorite,favorite,BrowserItemKind::Location,true,tr("Pinned folder")});
+    items.push_back({tr("Manage SMB shares"),"",BrowserItemKind::ManageSmb,true,tr("Add / edit / connect")});
     return items;
   }
-  if(mode==BrowserMode::SelectFolder) items.push_back({"[ Use this folder ]",current,BrowserItemKind::Use,true,current});
+  if(mode==BrowserMode::SelectFolder) items.push_back({tr("[ Use this folder ]"),current,BrowserItemKind::Use,true,current});
   if(mode==BrowserMode::Manage&&!g_fileClipboard.path.empty())
-    items.push_back({std::string("[ Paste ")+(g_fileClipboard.move?"moved":"copied")+" item here ]",current,
-                     BrowserItemKind::Paste,true,(g_fileClipboard.move?"Move ":"Copy ")+fileNameOf(g_fileClipboard.path)});
+    items.push_back({tr(g_fileClipboard.move?"[ Paste moved item here ]":"[ Paste copied item here ]"),current,
+                     BrowserItemKind::Paste,true,trFormat(g_fileClipboard.move?"Move %s":"Copy %s",fileNameOf(g_fileClipboard.path).c_str())});
   if(mode==BrowserMode::Manage){
     auto favorites=loadFavoriteFolders();
     bool pinned=std::any_of(favorites.begin(),favorites.end(),[&](const std::string &path){ return pathIdentity(path)==pathIdentity(current); });
-    items.push_back({pinned?"[ Unpin this folder ]":"[ Pin this folder ]",current,BrowserItemKind::Favorite,true,
-                     pinned?"Remove shortcut":"Keep in Locations"});
+    items.push_back({tr(pinned?"[ Unpin this folder ]":"[ Pin this folder ]"),current,BrowserItemKind::Favorite,true,
+                     tr(pinned?"Remove shortcut":"Keep in Locations")});
   }
-  items.push_back({"[ .. locations / parent ]",parentFolder(current),BrowserItemKind::Up,true,"Parent folder"});
+  items.push_back({tr("[ .. locations / parent ]"),parentFolder(current),BrowserItemKind::Up,true,tr("Parent folder")});
   DIR *dir=opendir(current.c_str());
   if(!dir){ opened=false; return items; }
   std::vector<BrowserItem> entries; struct dirent *entry;
@@ -4039,7 +4204,7 @@ static std::vector<BrowserItem> browserItems(const std::string &current,BrowserM
     }
     entries.push_back({std::string(entry->d_name)+(directory?"/":""),path,
                        directory?BrowserItemKind::Directory:BrowserItemKind::File,directory,
-                       directory?"Folder":humanBytes((uint64_t)info.st_size)});
+                       directory?tr("Folder"):humanBytes((uint64_t)info.st_size)});
   }
   closedir(dir);
   std::sort(entries.begin(),entries.end(),[](const BrowserItem &left,const BrowserItem &right){
@@ -4133,7 +4298,7 @@ static bool ejectUsbLocation(const std::string &stableId) {
   runBusyTask("Safely ejecting USB storage",location.label,
               [&]{ ejected=SwitchStorage::SafelyEjectUsb(location.id,&error); });
   if(ejected){ g_rescanAfterSettings=true; toastStatic("USB drive can now be removed"); return true; }
-  modalMessage(uiText("USB eject failed").c_str(),{error});
+  modalMessage(uiText("USB eject failed").c_str(),{uiText(error.c_str())});
   return false;
 }
 
@@ -4266,9 +4431,15 @@ static bool optEnabled(const Opt &o) {
     return false;
   return !o.gateKey || strcmp(iniGet(o.gateKey, ""), o.gateOff) != 0;
 }
+// Launcher languages keep their own names (English stays "English"); only the
+// "System" entry follows the active language.
+static const char *choiceText(const Opt &o, int i) {
+  if(o.ch==C_launcherLanguage && strcmp(o.ch[i].val,"system")) return o.ch[i].label;
+  return tr(o.ch[i].label);
+}
 static void optValue(const Opt &o, char *out, int n) {
   out[0]=0;
-  if (o.type==OT_CHOICE){ int i=choiceIdx(o); snprintf(out,n,"%s", i>=0?tr(o.ch[i].label):iniGet(o.key,optDefault(o))); }
+  if (o.type==OT_CHOICE){ int i=choiceIdx(o); snprintf(out,n,"%s", i>=0?choiceText(o,i):iniGet(o.key,optDefault(o))); }
   else if (o.type==OT_RANGE) snprintf(out,n,"%s", iniGet(o.key,o.def));
   else if (o.type==OT_SCALED_RANGE) {
     int value=(int)std::lround(std::strtod(iniGet(o.key,o.def),nullptr)*o.multiplier);
@@ -4393,8 +4564,8 @@ static const char *captureButton(SDL_GameController *pad) {
     drawText(g_font_big,px+28,py+22,
              fittedText(g_font_big,tr("Press a button to bind"),pw-56).c_str(),COL_TXT);
     fillRect(px+28,py+72,pw-56,1,(SDL_Color){255,255,255,24});
-    char sub[64]; snprintf(sub,sizeof(sub),"wait %ds to cancel", remain);
-    drawTextC(g_font,SW/2,py+132,sub, COL_DIM);
+    const std::string sub=trFormat("wait %ds to cancel",remain);
+    drawTextC(g_font,SW/2,py+132,sub.c_str(), COL_DIM);
     SDL_RenderPresent(g_ren);
     waitForNextFrame();
   }
@@ -4453,16 +4624,14 @@ static std::string captureButtonCombo(SDL_GameController *pad,const char *action
     clearUiBackground();
     int pw=840,ph=250,px=(SW-pw)/2,py=(SH-ph)/2;
     glassPanel(px,py,pw,ph);
-    std::string title="Hold the ";
-    title+=tr(action&&*action?action:"button");
-    title+=" combo";
+    const std::string title=trFormat("Hold the %s combo",tr(action&&*action?action:"button"));
     drawText(g_font_big,px+28,py+22,fittedText(g_font_big,title,pw-56).c_str(),COL_TXT);
     fillRect(px+28,py+72,pw-56,1,(SDL_Color){255,255,255,24});
     drawTextC(g_font,SW/2,py+108,tr(armed?"Hold every button, then release them":"Release the button used to open this screen"),COL_TXT);
     std::string current=maskText(captured|held);
-    drawTextC(g_font,SW/2,py+152,current.empty()?"Waiting...":current.c_str(),current.empty()?COL_DIM:COL_VAL);
-    char sub[64]; snprintf(sub,sizeof(sub),"%ds to cancel",remain);
-    drawTextC(g_font_sm,SW/2,py+206,sub,COL_DIM);
+    drawTextC(g_font,SW/2,py+152,current.empty()?tr("Waiting..."):current.c_str(),current.empty()?COL_DIM:COL_VAL);
+    const std::string sub=trFormat("%ds to cancel",remain);
+    drawTextC(g_font_sm,SW/2,py+206,sub.c_str(),COL_DIM);
     SDL_RenderPresent(g_ren);
     waitForNextFrame();
   }
@@ -4739,7 +4908,7 @@ static void optChoosePopup(const Opt &o) {
   std::vector<const char*> labels;
   int n = o.nch>32?32:o.nch;
   translated.reserve(n); labels.reserve(n);
-  for(int i=0;i<n;i++) translated.emplace_back(g_localization.Translate(o.ch[i].label));
+  for(int i=0;i<n;i++) translated.emplace_back(choiceText(o,i));
   for(const std::string &label:translated) labels.push_back(label.c_str());
   int idx = dropdown(tr(o.label), labels.data(), n, choiceIdx(o));
   if(idx>=0 && idx<o.nch) optSetChoice(o,o.ch[idx].val);
@@ -4837,22 +5006,22 @@ static void runSettings(int scr, SDL_GameController *pad, const char *ctx) {
 static std::string launcherUpdateStatusText() {
   const LauncherUpdateSnapshot snapshot=LauncherUpdate_GetSnapshot();
   switch(snapshot.state){
-    case LauncherUpdateState::Checking: return "Checking...";
-    case LauncherUpdateState::UpdateAvailable: return snapshot.release.tag+" available";
-    case LauncherUpdateState::UpToDate: return "Up to date";
+    case LauncherUpdateState::Checking: return tr("Checking...");
+    case LauncherUpdateState::UpdateAvailable: return trFormat("%s available",snapshot.release.tag.c_str());
+    case LauncherUpdateState::UpToDate: return tr("Up to date");
     case LauncherUpdateState::Downloading: {
       const uint64_t total=snapshot.total?snapshot.total:snapshot.release.assetSize;
       const uint64_t percent=total?std::min<uint64_t>(100,snapshot.downloaded*100/total):0;
-      return "Downloading "+std::to_string(percent)+"%";
+      return trFormat("Downloading %d%%",(int)percent);
     }
-    case LauncherUpdateState::ReadyToInstall: return "Ready to install";
-    case LauncherUpdateState::Installing: return "Installing...";
-    case LauncherUpdateState::Installed: return "Ready to exit";
-    case LauncherUpdateState::Cancelled: return "Cancelled";
-    case LauncherUpdateState::Error: return "Check failed";
+    case LauncherUpdateState::ReadyToInstall: return tr("Ready to install");
+    case LauncherUpdateState::Installing: return tr("Installing...");
+    case LauncherUpdateState::Installed: return tr("Ready to exit");
+    case LauncherUpdateState::Cancelled: return tr("Cancelled");
+    case LauncherUpdateState::Error: return tr("Check failed");
     case LauncherUpdateState::Idle: break;
   }
-  return std::string("Installed ")+installedReleaseTag();
+  return trFormat("Installed %s",installedReleaseTag().c_str());
 }
 
 static void launcherSettingsScreen() {
@@ -5110,8 +5279,8 @@ static void libraryStorageScreen() {
     auto shares=loadSmbSharesFromStore(); size_t mounted=0;
     for(const auto &share:shares) if(SwitchStorage::IsSmbMounted(share.id)) mounted++;
     size_t folderCount=loadGameSources().size();
-    std::string folderValue=std::to_string(folderCount)+(folderCount==1?" folder":" folders");
-    std::string smbValue=std::to_string(mounted)+" / "+std::to_string(shares.size())+" connected";
+    std::string folderValue=trFormat(folderCount==1?"%d folder":"%d folders",(int)folderCount);
+    std::string smbValue=trFormat("%d / %d connected",(int)mounted,(int)shares.size());
     const char *labels[rowCount]={"Game folders","File manager","SMB network shares","Download covers"};
     const char *values[rowCount]={folderValue.c_str(),tr("SD / USB / SMB"),smbValue.c_str(),"SteamGridDB"};
     for(int row=0;row<rowCount;row++){
@@ -5142,17 +5311,17 @@ static void runCheatSettings(Game &game,uint32_t crc) {
     // otherwise draw its last rows underneath an opaque panel.
     std::vector<std::string> notes; SDL_Color noteColor=COL_HI;
     if(!crc){
-      notes.emplace_back("Launch this game once so NetherSX2 can identify its CRC.");
+      notes.emplace_back(uiText("Launch this game once so NetherSX2 can identify its CRC."));
     } else if(!loaded){
-      notes.emplace_back("The PNACH file could not be read.");
+      notes.emplace_back(uiText("The PNACH file could not be read."));
     } else if(!cheats.file_exists){
-      notes.emplace_back("No cheat file found. Add this file to the cheats folder:");
+      notes.emplace_back(uiText("No cheat file found. Add this file to the cheats folder:"));
       char filename[32]; snprintf(filename,sizeof(filename),"%08X.pnach",crc);
       notes.emplace_back(filename);
     } else if(!cheats.count){
-      notes.emplace_back("No PNACH sections or named code blocks were found.");
+      notes.emplace_back(uiText("No PNACH sections or named code blocks were found."));
     } else if(!notice.empty()){
-      notes.push_back(notice);
+      notes.push_back(uiText(notice.c_str()));
       if(notice.find("Could not")==0) noteColor=(SDL_Color){235,120,120,255};
     }
     const int lineHeight=fontHeight(g_font)+8;
@@ -5285,7 +5454,7 @@ static bool retroAchievementsSignIn() {
   retroAchievementsClearSecret(password,sizeof(password));
   if(result!=RetroAchievementsLoginResult::Success){
     modalMessage(uiText("RetroAchievements sign-in failed").c_str(),{
-      response.error.empty()?"The account could not be signed in.":response.error
+      uiText(response.error.empty()?"The account could not be signed in.":response.error.c_str())
     });
     return false;
   }
@@ -5305,7 +5474,7 @@ static bool retroAchievementsSignIn() {
     return false;
   }
   syncRetroAchievementsToEmulatorConfig();
-  modalMessage(uiText("RetroAchievements").c_str(),{uiText("Signed in as ")+response.username+".",
+  modalMessage(uiText("RetroAchievements").c_str(),{trFormat("Signed in as %s.",response.username.c_str()),
                uiText("Achievements will activate the next time a game starts.")});
   return true;
 }
@@ -5389,11 +5558,11 @@ static void retroAchievementsScreen() {
     const char *labels[RA_ROW_COUNT]={"Account","Achievements","Rich presence","Notifications",
                                       loggedIn?"Change account":"Sign in","Sign out","Back"};
     const char *values[RA_ROW_COUNT]={
-      loggedIn?storeGet(g_global,"Achievements/Username",""):"Not signed in",
-      enabled?"On":"Off",
-      !strcmp(storeGet(g_global,"Achievements/RichPresence","true"),"true")?"On":"Off",
-      !strcmp(storeGet(g_global,"Achievements/Notifications","true"),"true")?"On":"Off",
-      ">",loggedIn?">":"Unavailable","<"
+      loggedIn?storeGet(g_global,"Achievements/Username",""):tr("Not signed in"),
+      tr(enabled?"On":"Off"),
+      tr(!strcmp(storeGet(g_global,"Achievements/RichPresence","true"),"true")?"On":"Off"),
+      tr(!strcmp(storeGet(g_global,"Achievements/Notifications","true"),"true")?"On":"Off"),
+      ">",loggedIn?">":tr("Unavailable"),"<"
     };
     for(int row=0;row<RA_ROW_COUNT;row++){
       const int slot=y0+row*rowH;
@@ -5511,7 +5680,7 @@ static void runSettingsRoot(SDL_GameController *pad, const char *ctx, Game *game
       const SDL_Color labelColor=current?COL_VAL:COL_TXT,valueColor=current?COL_VAL:COL_DIM;
       if(global&&index==launcherRow){
         const char *theme=storeGet(g_global,"Wrapper/Theme","animated");
-        const char *value=!strcmp(theme,"classic")?"Classic":"PS2";
+        const char *value=tr(!strcmp(theme,"classic")?"Classic":"PS2");
         drawSettingsRowText(tr("Launcher"),value,slot,colW,labelX,valX,current,labelColor,valueColor,false,rowH);
       } else if(global&&index==libraryRow){
         drawSettingsRowText(tr("Library & storage"),tr("games / files / network"),
@@ -5712,7 +5881,7 @@ static std::vector<std::string> wrapReleaseNotes(const std::string &notes,int ma
     if(paragraphEnd==notes.size()) break;
     paragraphStart=paragraphEnd+1;
   }
-  if(lines.empty()) lines.emplace_back("No release notes were provided.");
+  if(lines.empty()) lines.emplace_back(uiText("No release notes were provided."));
   return lines;
 }
 
@@ -5766,7 +5935,8 @@ static void runUpdateScreen() {
     if(snapshot.release.tag!=wrappedTag||snapshot.release.notes!=wrappedBody){
       wrappedTag=snapshot.release.tag;
       wrappedBody=snapshot.release.notes;
-      wrappedLines=wrapReleaseNotes(wrappedBody.empty()?"Release notes will appear here.":wrappedBody,bodyWidth-20);
+      // Release notes are published text; only the launcher's own placeholders translate.
+      wrappedLines=wrapReleaseNotes(uiText(wrappedBody.empty()?"Release notes will appear here.":wrappedBody.c_str()),bodyWidth-20);
       scroll=0;
     }
     const int maxScroll=std::max(0,(int)wrappedLines.size()-visibleLines);
@@ -5804,24 +5974,24 @@ static void runUpdateScreen() {
     clearUiBackground();
     fillRect(0,0,SW,SH,(SDL_Color){0,0,0,105});
     glassPanel(panelX,panelY,panelWidth,panelHeight);
-    drawText(g_font_big,bodyX,panelY+22,"NetherSX2 Update",COL_TXT);
+    drawText(g_font_big,bodyX,panelY+22,tr("NetherSX2 Update"),COL_TXT);
     fillRect(bodyX,panelY+72,bodyWidth,1,(SDL_Color){255,255,255,24});
 
     std::string status;
     switch(snapshot.state){
-      case LauncherUpdateState::Idle: status="Ready to check for updates"; break;
-      case LauncherUpdateState::Checking: status="Checking GitHub for the latest release..."; break;
+      case LauncherUpdateState::Idle: status=tr("Ready to check for updates"); break;
+      case LauncherUpdateState::Checking: status=tr("Checking GitHub for the latest release..."); break;
       case LauncherUpdateState::UpdateAvailable:
-        status="Version "+snapshot.release.tag+" is available    Installed: "+installedReleaseTag(); break;
+        status=trFormat("Version %s is available    Installed: %s",snapshot.release.tag.c_str(),installedReleaseTag().c_str()); break;
       case LauncherUpdateState::UpToDate:
-        status="You are up to date    Installed: "+installedReleaseTag(); break;
+        status=trFormat("You are up to date    Installed: %s",installedReleaseTag().c_str()); break;
       case LauncherUpdateState::Downloading:
-        status=cancelRequested?"Cancelling download...":"Downloading "+snapshot.release.assetName; break;
-      case LauncherUpdateState::ReadyToInstall: status="Preparing installation..."; break;
-      case LauncherUpdateState::Installing: status="Installing update..."; break;
-      case LauncherUpdateState::Installed: status="Update installed successfully - relaunch NetherSX2 manually"; break;
-      case LauncherUpdateState::Cancelled: status="Update cancelled"; break;
-      case LauncherUpdateState::Error: status=snapshot.error.empty()?"Update failed":snapshot.error; break;
+        status=cancelRequested?std::string(tr("Cancelling download...")):trFormat("Downloading %s",snapshot.release.assetName.c_str()); break;
+      case LauncherUpdateState::ReadyToInstall: status=tr("Preparing installation..."); break;
+      case LauncherUpdateState::Installing: status=tr("Installing update..."); break;
+      case LauncherUpdateState::Installed: status=tr("Update installed successfully - relaunch NetherSX2 manually"); break;
+      case LauncherUpdateState::Cancelled: status=tr("Update cancelled"); break;
+      case LauncherUpdateState::Error: status=uiText(snapshot.error.empty()?"Update failed":snapshot.error.c_str()); break;
     }
     drawScrollTextL(g_font_sm,bodyX,panelY+92,bodyWidth,status.c_str(),
       snapshot.state==LauncherUpdateState::Error?(SDL_Color){235,125,115,255}:COL_VAL);
@@ -5886,9 +6056,9 @@ static void drawUpdateNotification() {
   }
   const int width=std::min(540,SW-40),height=92,x=SW-width-24,y=SH-height-58;
   glassPanel(x,y,width,height);
-  const std::string title="NetherSX2 "+g_updateNoticeTag+" is available";
+  const std::string title=trFormat("NetherSX2 %s is available",g_updateNoticeTag.c_str());
   drawText(g_font,x+22,y+16,ellipsizedText(g_font,title,width-44).c_str(),COL_VAL);
-  drawText(g_font_sm,x+22,y+54,"Open Settings > Launcher > Check for Updates",COL_TXT);
+  drawText(g_font_sm,x+22,y+54,tr("Open Settings > Launcher > Check for Updates"),COL_TXT);
 }
 
 static bool biosPresent() {
@@ -6090,8 +6260,8 @@ static void downloadCover(Game &g) {
     std::atomic_bool cancel{false}; int result=GRIDDB_NO_NET;
     runBusyTask("Searching SteamGridDB",query,[&]{ result=griddb_search_games(key,query,matches,&cancel); },&cancel);
     if(cancel.load(std::memory_order_acquire)) return;
-    if(result!=GRIDDB_OK&&result!=GRIDDB_NOT_FOUND){ modalMessage(uiText("Cover search failed").c_str(),{gridDbErrorText(result)}); return; }
-    std::vector<std::string> labels={"Custom search..."};
+    if(result!=GRIDDB_OK&&result!=GRIDDB_NOT_FOUND){ modalMessage(uiText("Cover search failed").c_str(),{uiText(gridDbErrorText(result))}); return; }
+    std::vector<std::string> labels={uiText("Custom search...")};
     for(const auto &match:matches) labels.push_back(match.name);
     std::vector<const char*> names; names.reserve(labels.size());
     for(const auto &label:labels) names.push_back(label.c_str());
@@ -6110,7 +6280,7 @@ static void downloadCover(Game &g) {
   runBusyTask("Loading available artwork",selectedGame.name,
               [&]{ result=griddb_fetch_artworks(key,selectedGame.id,artworks,&artworkCancel); },&artworkCancel);
   if(artworkCancel.load(std::memory_order_acquire)) return;
-  if(result!=GRIDDB_OK){ modalMessage(uiText("Artwork search failed").c_str(),{gridDbErrorText(result)}); return; }
+  if(result!=GRIDDB_OK){ modalMessage(uiText("Artwork search failed").c_str(),{uiText(gridDbErrorText(result))}); return; }
   int artworkIndex=chooseCoverArtwork(artworks,selectedGame.name.c_str());
   if(artworkIndex<0) return;
   std::atomic_bool downloadCancel{false};
@@ -6276,7 +6446,7 @@ static void downloadAllCovers() {
   std::atomic_bool cancel{false};
   std::atomic_int ok{0},fail{0};
   std::vector<ArtworkResult> downloaded;
-  runBusyTask("Downloading artwork",std::to_string(pending.size())+" games queued",[&]{
+  runBusyTask("Downloading artwork",trFormat("%d games queued",(int)pending.size()),[&]{
     for(const auto &job:pending){
       if(cancel.load(std::memory_order_acquire)) break;
       ArtworkResult saved;saved.gameKey=job.gameKey;saved.id=job.id;
@@ -6413,7 +6583,7 @@ static void forwarderWizard(Game &g) {
     runBusyTask("Creating HOME shortcut",g.title,
                 [&]{ ok=forwarder_create(g.key,name,author,icon,err,sizeof(err)); });
     if(ok){ toastStatic("HOME shortcut installed"); done=true; }
-  else modalMessage(uiText("Shortcut failed").c_str(), { err[0]?err:uiText("Unknown error") });
+  else modalMessage(uiText("Shortcut failed").c_str(), { uiText(err[0]?err:"Unknown error") });
     beginScreenFx();
   };
   auto activate=[&](){
@@ -7267,6 +7437,7 @@ static void cleanupLauncher() {
   if(g_font_big) TTF_CloseFont(g_font_big);
   if(g_font_caption) TTF_CloseFont(g_font_caption);
   if(g_font_hint) TTF_CloseFont(g_font_hint);
+  closeFallbackFonts();
   g_font=g_font_sm=g_font_big=g_font_caption=g_font_hint=nullptr;
   g_loadedFontType=PlSharedFontType_Total;
   if(g_plReady) plExit();
@@ -7343,7 +7514,7 @@ static void runAppletInstaller() {
       drawWrappedCentered(g_font_sm,SW/2,panelY+128,textWidth,32,4,tr("You can close this installer and launch NetherSX2 from HOME."),COL_TXT);
     } else if(state==State::Failed){
       drawWrappedCentered(g_font,SW/2,panelY+46,textWidth,40,2,tr("Installation failed"),(SDL_Color){255,155,155,255});
-      drawWrappedCentered(g_font_sm,SW/2,panelY+118,textWidth,30,5,error.c_str(),COL_TXT);
+      drawWrappedCentered(g_font_sm,SW/2,panelY+118,textWidth,30,5,uiText(error.c_str()).c_str(),COL_TXT);
     } else {
       drawWrappedCentered(g_font,SW/2,panelY+42,textWidth,40,2,tr("NetherSX2 is running in applet mode."),COL_VAL);
       drawWrappedCentered(g_font_sm,SW/2,panelY+112,textWidth,31,3,tr("Applet mode has limited memory and is not suitable for emulation."),COL_TXT);
@@ -7454,7 +7625,7 @@ int main(int argc, char **argv){
   for(const char *directory:directories) if(!ensureDirectory(directory)) return startupFailure("Could not create the NetherSX2 data directories.");
   migrateLegacyEmuHosts();
   if(!updateRecoveryOk)
-    modalMessage(uiText("Update recovery failed").c_str(),{updateRecoveryError,uiText("The installed launcher was left unchanged.")});
+    modalMessage(uiText("Update recovery failed").c_str(),{uiText(updateRecoveryError.c_str()),uiText("The installed launcher was left unchanged.")});
 
   struct stat configStat{};
   bool firstRun=stat(LAUNCHER_INI,&configStat)!=0;
@@ -7964,7 +8135,7 @@ int main(int argc, char **argv){
     bool configSaved=storeSave(effective,EMU_INI);
     willChain=haveCore&&haveEmulator&&haveResources&&configSaved;
     if(willChain&&lsfgWarning){
-      modalMessage(uiText("Launch notice").c_str(),{lsfgWarning});
+      modalMessage(uiText("Launch notice").c_str(),{uiText(lsfgWarning)});
     } else if(!willChain){
       if(!haveResources) modalMessageStatic("Launch failed",{"Could not extract NetherSX2 resources (SD full?)"});
       else if(!haveCore||!haveEmulator) modalMessageStatic("Launch failed",{"Could not extract emulator files (SD full?)"});
