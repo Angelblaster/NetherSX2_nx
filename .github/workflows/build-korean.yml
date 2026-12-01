@@ -1,0 +1,134 @@
+# Builds the Korean NetherSX2 launcher.
+#
+# Only the SDL launcher carries the Korean translation, so this workflow reuses
+# the emulator cores, emulator NROs and bundled resources from the matching
+# official NetherSX2_nx release (no APKs or Mesa SDK needed here), rebuilds the
+# launcher from this branch and repacks a single NetherSX2.nro.
+
+name: Build Korean launcher
+
+on:
+  push:
+    branches: [ko-translation]
+    tags: ['*-ko*']
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Official NaGaa95/NetherSX2_nx release whose bundle is reused
+        required: true
+        default: '1.4.1'
+
+env:
+  UPSTREAM_REPO: NaGaa95/NetherSX2_nx
+  UPSTREAM_TAG: ${{ inputs.upstream_tag || '1.4.1' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install host tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build git python3 curl ca-certificates jq unzip
+
+      - uses: actions/checkout@v4
+
+      - name: Install Switch libraries
+        run: |
+          dkp-pacman -Sy --noconfirm
+          dkp-pacman -S --noconfirm --needed switch-sdl2 switch-sdl2_ttf switch-sdl2_image \
+            switch-curl switch-mesa switch-libdrm_nouveau switch-ntfs-3g switch-libpng switch-libjpeg-turbo
+
+      - name: Download the official ${{ env.UPSTREAM_TAG }} bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p upstream
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$UPSTREAM_REPO/releases/tags/$UPSTREAM_TAG" > upstream/release.json
+          jq -r '.assets[] | "\(.name)\t\(.size)\t\(.digest // "")"' upstream/release.json
+          asset=$(jq -c '[.assets[] | select(.name | test("\\.nro$"; "i"))] | (map(select(.name | ascii_downcase == "nethersx2.nro")) + .)[0] // empty' upstream/release.json)
+          if [ -z "$asset" ]; then
+            asset=$(jq -c '[.assets[] | select(.name | test("\\.zip$"; "i"))][0] // empty' upstream/release.json)
+          fi
+          [ -n "$asset" ] || { echo "No NRO or ZIP asset in $UPSTREAM_REPO $UPSTREAM_TAG" >&2; exit 1; }
+          name=$(jq -r '.name' <<<"$asset")
+          curl -fsSL -o "upstream/$name" "$(jq -r '.browser_download_url' <<<"$asset")"
+          digest=$(jq -r '.digest // ""' <<<"$asset")
+          if [ "${digest#sha256:}" != "$digest" ]; then
+            echo "${digest#sha256:}  upstream/$name" | sha256sum -c -
+          fi
+          case "$name" in
+            *.zip|*.ZIP)
+              unzip -q "upstream/$name" -d upstream/zip
+              found=$(find upstream/zip -iname 'NetherSX2.nro' | head -n1)
+              [ -n "$found" ] || { echo "NetherSX2.nro not found in $name" >&2; exit 1; }
+              mv "$found" upstream/official.nro ;;
+            *) mv "upstream/$name" upstream/official.nro ;;
+          esac
+          ls -la upstream/official.nro
+
+      - name: Reuse the official cores, emulators and resources
+        run: |
+          set -euo pipefail
+          python3 tools/extract_nro_romfs.py upstream/official.nro upstream/romfs
+          for path in cores/emucore_4248.so cores/emucore_3668.so \
+                      emu/NetherSX2_nx_dk.nro emu/NetherSX2_nx_gl.nro emu/NetherSX2_nx_vk.nro \
+                      res/4248/GameIndex.yaml res/3668/GameIndex.yaml; do
+            [ -s "upstream/romfs/$path" ] || { echo "Official bundle lacks $path" >&2; exit 1; }
+          done
+          for dir in cores emu res; do
+            rm -rf "launcher/romfs/$dir"
+            cp -a "upstream/romfs/$dir" "launcher/romfs/$dir"
+          done
+
+      - name: Build launcher storage dependencies
+        run: |
+          cmake -S launcher/dependencies -B launcher/dependencies/build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" -DCMAKE_BUILD_TYPE=Release
+          cmake --build launcher/dependencies/build --parallel
+
+      - name: Build the Korean launcher
+        run: make -C launcher -j"$(nproc)"
+
+      - name: Check the packed NRO
+        run: |
+          set -euo pipefail
+          python3 tools/extract_nro_romfs.py launcher/NetherSX2.nro check/romfs
+          (cd upstream/romfs && find cores emu res -type f | sort) > upstream/files.txt
+          (cd check/romfs && find cores emu res -type f | sort) > check/files.txt
+          diff -u upstream/files.txt check/files.txt
+          while IFS= read -r path; do
+            cmp -s "upstream/romfs/$path" "check/romfs/$path" || { echo "Changed: $path" >&2; exit 1; }
+          done < upstream/files.txt
+          mkdir -p dist
+          cp launcher/NetherSX2.nro dist/NetherSX2.nro
+          {
+            echo "### NetherSX2 한국어 런처"
+            echo ""
+            echo "- 기반 릴리스: \`$UPSTREAM_REPO@$UPSTREAM_TAG\` (코어·에뮬레이터·리소스 재사용)"
+            echo "- 소스 커밋: \`$GITHUB_SHA\`"
+            echo "- 크기: $(stat -c %s dist/NetherSX2.nro) bytes"
+            echo "- SHA-256: \`$(sha256sum dist/NetherSX2.nro | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetherSX2-ko-${{ env.UPSTREAM_TAG }}
+          path: dist/NetherSX2.nro
+          if-no-files-found: error
+
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/NetherSX2.nro
+          prerelease: false
