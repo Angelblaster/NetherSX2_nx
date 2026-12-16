@@ -17,11 +17,11 @@ on:
       upstream_tag:
         description: Official NaGaa95/NetherSX2_nx release whose bundle is reused
         required: true
-        default: '1.4.1'
+        default: '1.4.2'
 
 env:
   UPSTREAM_REPO: NaGaa95/NetherSX2_nx
-  UPSTREAM_TAG: ${{ inputs.upstream_tag || '1.4.1' }}
+  UPSTREAM_TAG: ${{ inputs.upstream_tag || '1.4.2' }}
 
 jobs:
   build:
