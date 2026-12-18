@@ -42,9 +42,27 @@ jobs:
 
       - name: Install Switch libraries
         run: |
-          dkp-pacman -Sy --noconfirm
-          dkp-pacman -S --noconfirm --needed switch-sdl2 switch-sdl2_ttf switch-sdl2_image \
-            switch-curl switch-mesa switch-libdrm_nouveau switch-ntfs-3g switch-libpng switch-libjpeg-turbo
+          # The devkita64 image already ships these; only touch pkg.devkitpro.org
+          # (which sometimes refuses CI runners) when something is really missing.
+          packages=(switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-curl switch-mesa
+                    switch-libdrm_nouveau switch-ntfs-3g switch-libpng switch-libjpeg-turbo)
+          missing=()
+          for package in "${packages[@]}"; do
+            dkp-pacman -Q "$package" >/dev/null 2>&1 || missing+=("$package")
+          done
+          if [ ${#missing[@]} -eq 0 ]; then
+            echo "All Switch libraries are already in the image."
+            exit 0
+          fi
+          echo "Installing: ${missing[*]}"
+          for attempt in 1 2 3; do
+            if dkp-pacman -Sy --noconfirm && dkp-pacman -S --noconfirm --needed "${missing[@]}"; then
+              exit 0
+            fi
+            echo "Package server attempt $attempt failed; retrying in 20s"
+            sleep 20
+          done
+          exit 1
 
       - name: Download the official ${{ env.UPSTREAM_TAG }} bundle
         env:
